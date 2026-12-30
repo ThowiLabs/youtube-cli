@@ -1,0 +1,84 @@
+name: Release
+
+# Versioned releases, two equivalent ways:
+#   1. Manual: Actions -> Release -> Run workflow, type the version
+#      (for example 0.1.0). The workflow validates it against
+#      Cargo.toml, builds the four platform binaries, creates the
+#      v<version> tag and publishes the GitHub Release.
+#   2. Tag: bump the version in Cargo.toml, commit, then push the
+#      matching v<version> tag.
+# The version in Cargo.toml is the single source of truth; a mismatch
+# fails the build. No prereleases. See context/02-releases.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, must match Cargo.toml (e.g. 0.1.0)"
+        type: string
+        required: true
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ inputs.version }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -n "$INPUT_VERSION" ]; then
+            version="${INPUT_VERSION#v}"
+          elif [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Version '$version' is not X.Y.Z"
+            exit 1
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          ls -lh dist
+          (cd dist && sha256sum youtube-cli-* > SHA256SUMS && cat SHA256SUMS)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Bump the version in Cargo.toml for a new release."
+            exit 1
+          fi
+          # On manual dispatch this also creates and pushes the tag
+          # pointing at the exact commit that was built. On tag push
+          # the tag already exists and is reused.
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "youtube-cli $TAG" \
+            --generate-notes

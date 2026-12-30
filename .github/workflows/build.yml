@@ -1,0 +1,184 @@
+name: Build
+
+# Reusable matrix build shared by CI (push/PR) and Release (tag or
+# manual dispatch), so a release binary is built exactly like the one
+# CI already validated. Linux is static musl; Windows is MinGW only,
+# never MSVC (x86_64-pc-windows-gnu, aarch64-pc-windows-gnullvm with
+# LLVM-MinGW). The Rust compiler version is pinned below so every
+# release is built with a known, recorded toolchain.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release version to validate against Cargo.toml (optional)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.99.1"
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: linux-amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            kind: linux
+          - asset: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            kind: linux
+          - asset: windows-amd64
+            runner: ubuntu-24.04
+            target: x86_64-pc-windows-gnu
+            kind: windows-gnu
+          - asset: windows-arm64
+            runner: ubuntu-24.04
+            target: aarch64-pc-windows-gnullvm
+            kind: windows-gnullvm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve and validate version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from Cargo.toml"
+            exit 1
+          fi
+          # Version control: the tag / dispatched version must match
+          # Cargo.toml exactly. Bump the version in a commit first.
+          expected=""
+          case "$GITHUB_REF" in
+            refs/tags/*) expected="${GITHUB_REF_NAME#v}" ;;
+          esac
+          if [ -n "$INPUT_VERSION" ]; then
+            expected="${INPUT_VERSION#v}"
+          fi
+          if [ -n "$expected" ] && [ "$expected" != "$version" ]; then
+            echo "::error::Release version $expected does not match Cargo.toml version $version. Bump Cargo.toml in a commit before releasing."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version (rustc $RUST_VERSION)"
+
+      - name: Install musl tools
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install MinGW-w64
+        if: matrix.kind == 'windows-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - name: Install LLVM-MinGW
+        if: matrix.kind == 'windows-gnullvm'
+        env:
+          LLVM_MINGW_VERSION: "20261215"
+          LLVM_MINGW_SHA256: 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be
+        run: |
+          archive="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -fsSL -o "$archive" "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${archive}"
+          echo "${LLVM_MINGW_SHA256}  ${archive}" | sha256sum -c -
+          tar -xJf "$archive"
+          echo "$PWD/llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-${{ env.RUST_VERSION }}
+
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          case "$KIND" in
+            linux)
+              upper="$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')"
+              lower="$(printf '%s' "$TARGET" | tr '-' '_')"
+              export "CARGO_TARGET_${upper}_LINKER=musl-gcc"
+              export "CC_${lower}=musl-gcc"
+              ;;
+            windows-gnu)
+              export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+              export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+              export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+              export RUSTFLAGS="-C target-feature=+crt-static"
+              ;;
+            windows-gnullvm)
+              export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang
+              export CC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang
+              export AR_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-ar
+              export RUSTFLAGS="-C target-feature=+crt-static"
+              ;;
+          esac
+          rustc --version
+          cargo build --locked --release --target "$TARGET" --bin youtube-cli
+
+      - name: Package and verify
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+          ASSET: ${{ matrix.asset }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ext=""
+          case "$KIND" in windows-*) ext=".exe" ;; esac
+          mkdir -p dist
+          out="dist/youtube-cli-${VERSION}-${ASSET}${ext}"
+          cp "target/${TARGET}/release/youtube-cli${ext}" "$out"
+          ls -lh "$out"
+          case "$KIND" in
+            linux)
+              file "$out"
+              if ! file "$out" | grep -Eq 'statically linked|static-pie linked'; then
+                echo "::error::Linux binary is not statically linked"
+                exit 1
+              fi
+              ;;
+            windows-gnu)
+              imports="$(x86_64-w64-mingw32-objdump -p "$out" | grep -i 'DLL Name:' || true)"
+              ;;
+            windows-gnullvm)
+              objdump="$(command -v aarch64-w64-mingw32-objdump || command -v llvm-objdump)"
+              imports="$("$objdump" -p "$out" | grep -i 'DLL Name:' || true)"
+              ;;
+          esac
+          if [ "${KIND#windows}" != "$KIND" ]; then
+            echo "Imported DLLs:"
+            echo "$imports"
+            if printf '%s' "$imports" | grep -Eiq 'vcruntime|msvcp|concrt|libgcc|libwinpthread|libstdc'; then
+              echo "::error::Windows binary imports a non-system runtime DLL (VC++ redistributable or MinGW runtime)"
+              exit 1
+            fi
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: youtube-cli-${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
