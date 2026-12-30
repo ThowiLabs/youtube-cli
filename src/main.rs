@@ -12,54 +12,90 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use youtube_core::{default_config_dir, UploadOptions, VideoUpdate, YtError, YouTube};
+use youtube_core::{
+    default_config_dir, AnalyticsOptions, ProfileDefaults, UploadOptions, VideoUpdate,
+    VideosListOptions, YtError, YouTube,
+};
 
 const VERSION: &str = concat!("youtube-cli ", env!("CARGO_PKG_VERSION"));
 
-const HELP: &str = "\
-youtube-cli - YouTube Data API v3 from the command line
+const HELP: &str = r#"
+youtube-cli - YouTube Data API v3 + Analytics from the command line
 
 USAGE:
     youtube-cli [global flags] <command> [options]
 
 GLOBAL FLAGS (anywhere):
-    --json                 machine-readable JSON output
+    --json                 machine-readable JSON envelope output
     --config-dir <dir>     config directory (default: $YOUTUBE_CLI_HOME
                            or ~/.config/youtube-cli)
     --profile <name>       account profile (default: default)
     --help, --version
 
 SETUP:
-    1. In Google Cloud Console, enable YouTube Data API v3 and create
-       an OAuth client of type Desktop. Download its JSON.
+    1. In Google Cloud Console, enable YouTube Data API v3 and
+       YouTube Analytics API, create an OAuth client of type
+       Desktop. Download its JSON.
     2. youtube-cli auth import <client_secret.json>
     3. youtube-cli auth login        (opens the consent flow locally)
+    Scopes: youtube.force-ssl + yt-analytics.readonly.
+    --monetary-scope also requests yt-analytics-monetary.readonly.
 
 AUTH:
     auth import <file> [--force]     store the OAuth client JSON
-    auth login [--port <n>]          authorize via local loopback (desktop)
-    auth url                         print consent URL (server/headless)
+    auth login [--port <n>] [--monetary-scope]
+    auth url [--monetary-scope]      print consent URL (server/headless)
     auth complete <code-or-url>      finish authorization from redirect URL
     auth status                      configuration and authorization state
     auth logout [--yes]              delete stored token (dry-run without --yes)
 
+PROFILE DEFAULTS AND QUOTA:
+    config defaults get              show profile upload defaults
+    config defaults set [--language es] [--audio-language es]
+        [--category <id>] [--privacy <p>] [--made-for-kids yes|no]
+        [--notify-subscribers[=yes|no]]   (empty value clears a field)
+    quota                            local quota estimate for today
+
 CHANNEL AND VIDEOS:
     channel                          your channel details
-    videos list [--limit <n>] [--page-token <t>]
-    videos get <video-id>
+    videos list [--limit <n>] [--page-token <t>] [--query <text>]
+        [--privacy public|unlisted|private]
+        [--order date|relevance|title|viewCount]
+    videos get <id>[,<id>...] [<id>...]   one batch call, processingDetails included
+    videos status <video-id>         upload/processing state and failure reasons
     videos upload <file> --title <t> [--description <d>]
         [--tags <a,b,c>] [--category <id>] [--privacy public|unlisted|private]
-        [--made-for-kids yes|no] [--notify-subscribers]
-        [--thumbnail <image.jpg|png>] [--dry-run]
+        [--language <tag>] [--audio-language <tag>]
+        [--publish-at <RFC3339>]     schedule; stays private until then
+        [--synthetic-media yes|no]   altered/AI content disclosure
+        [--paid-promotion yes|no]    paid product placement
+        [--made-for-kids yes|no] [--notify-subscribers[=yes|no]]
+        [--thumbnail <image.jpg|png>]  >2 MB auto-compressed when possible
+        [--playlist-id <id>]         add to playlist after upload
+        [--wait-processed] [--wait-timeout <secs>]
+        [--dry-run]                  validate everything, warn, upload nothing
     videos update <video-id> [--title <t>] [--description <d>]
         [--tags <a,b,c>] [--category <id>] [--privacy <p>]
-        [--made-for-kids yes|no]
+        [--language <tag>] [--audio-language <tag>]
+        [--publish-at <RFC3339>] [--synthetic-media yes|no]
+        [--paid-promotion yes|no] [--made-for-kids yes|no]
     videos thumbnail <video-id> <image.jpg|png>
     videos delete <video-id> [--yes] (dry-run without --yes)
 
+PLAYLISTS:
+    playlists list [--limit <n>] [--page-token <t>]
+    playlists create --title <t> [--description <d>] [--privacy <p>]
+    playlists update <playlist-id> [--title <t>] [--description <d>]
+        [--privacy <p>]
+    playlist-items list <playlist-id> [--limit <n>] [--page-token <t>]
+    playlist-items add <playlist-id> <video-id> [--position <n>]
+    playlist-items remove <item-id> [--yes] (dry-run without --yes)
+
 COMMENTS:
-    comments list <video-id> [--limit <n>] [--order time|relevance]
-        [--page-token <t>]
+    comments list [<video-id>] [--limit <n>] [--order time|relevance]
+        [--page-token <t>] [--moderation-status published|heldForReview|likelySpam]
+        [--search-terms <text>]
+        Without a video id: whole-channel inbox.
     comments add <video-id> --text <text>
     comments reply <comment-id> --text <text>
     comments edit <comment-id> --text <text>
@@ -67,23 +103,37 @@ COMMENTS:
     comments moderate <comment-id> --status published|heldForReview|rejected
         [--ban-author]
 
-SEARCH:
-    search <query...> [--limit <n>] [--page-token <t>]
+CAPTIONS:
+    captions list <video-id>
+    captions upload <video-id> <file.srt|vtt|sbv|ttml>
+        --language <tag> [--name <name>] [--draft]
+    captions delete <caption-id> [--yes] (dry-run without --yes)
 
-Notes: default privacy on upload is private; category 22 is
-People & Blogs. Vertical videos up to 3 minutes become Shorts
-automatically. Exit codes: 0 ok, 1 error, 2 usage.
+SEARCH AND ANALYTICS:
+    search [<query...>] [--limit <n>] [--page-token <t>]
+        [--channel-id <id>] [--mine]
+        [--order date|relevance|title|viewCount|rating]
+    analytics [--preset overview|daily|traffic|retention|impressions|revenue]
+        [--video-id <id>] [--start-date YYYY-MM-DD] [--end-date YYYY-MM-DD]
+        [--metrics <a,b>] [--dimensions <a,b>] [--filters <f>]
+        [--sort <s>] [--limit <n>]
+
+Notes: upload defaults come from the profile (config defaults),
+else private + category 22. Vertical videos up to 3 minutes become
+Shorts automatically. Exit codes: 0 ok, 1 error, 2 usage.
 With --json, stdout is one envelope object:
-  {\"ok\": true, \"command\": \"videos.list\", \"data\": {...},
-   \"meta\": {\"version\": \"x.y.z\"}}
-  {\"ok\": false, \"command\": \"...\", \"error\": {\"code\": \"quota_exceeded\",
-   \"message\": \"...\", \"http_status\": 403, \"reason\": \"quotaExceeded\",
-   \"retryable\": false, \"hint\": \"...\"}, \"meta\": {...}}
-Error codes are stable for scripts: quota_exceeded, rate_limited,
+  {"ok": true, "command": "videos.list", "data": {...},
+   "meta": {"version": "x.y.z", "quota": {...}}}
+  {"ok": false, "command": "...", "error": {"code": "quota_exceeded",
+   "message": "...", "api_message": "<raw Google message>",
+   "http_status": 403, "reason": "quotaExceeded",
+   "retryable": false, "hint": "..."}, "meta": {...}}
+Error codes are stable for scripts: quota_exceeded,
+upload_limit_exceeded, rate_limited, insufficient_scope,
 auth_expired, not_authorized, unauthorized, forbidden, not_found,
 invalid_argument, invalid_request, usage_error, network_error,
 api_unavailable, api_error, io_error, invalid_config.
-";
+"#;
 
 struct Globals {
     json: bool,
@@ -127,8 +177,39 @@ const VALUE_FLAGS: &[&str] = &[
     "status",
     "port",
     "thumbnail",
+    "language",
+    "audio-language",
+    "publish-at",
+    "synthetic-media",
+    "paid-promotion",
+    "playlist-id",
+    "wait-timeout",
+    "query",
+    "channel-id",
+    "moderation-status",
+    "search-terms",
+    "preset",
+    "video-id",
+    "start-date",
+    "end-date",
+    "metrics",
+    "dimensions",
+    "filters",
+    "sort",
+    "position",
+    "name",
 ];
-const BOOL_FLAGS: &[&str] = &["yes", "dry-run", "force", "ban-author", "notify-subscribers"];
+const BOOL_FLAGS: &[&str] = &[
+    "yes",
+    "dry-run",
+    "force",
+    "ban-author",
+    "notify-subscribers",
+    "wait-processed",
+    "mine",
+    "monetary-scope",
+    "draft",
+];
 
 fn parse_args(tokens: &[String]) -> Result<Args, Usage> {
     let mut pos = Vec::new();
@@ -216,12 +297,12 @@ fn extract_globals(argv: Vec<String>) -> Result<(Globals, Vec<String>), Usage> {
 ///                     "http_status": 403, "reason": "quotaExceeded",
 ///                     "retryable": false, "hint": "..."}}
 /// Progress and human diagnostics stay on stderr.
-fn emit_ok(command: &str, value: &Value) {
+fn emit_ok(command: &str, value: &Value, quota: Option<&Value>) {
     let envelope = json!({
         "ok": true,
         "command": command,
         "data": value,
-        "meta": { "version": env!("CARGO_PKG_VERSION") },
+        "meta": { "version": env!("CARGO_PKG_VERSION"), "quota": quota },
     });
     println!(
         "{}",
@@ -229,12 +310,12 @@ fn emit_ok(command: &str, value: &Value) {
     );
 }
 
-fn emit_error(command: &str, error: &YtError) {
+fn emit_error(command: &str, error: &YtError, quota: Option<&Value>) {
     let envelope = json!({
         "ok": false,
         "command": command,
         "error": error.to_json(),
-        "meta": { "version": env!("CARGO_PKG_VERSION") },
+        "meta": { "version": env!("CARGO_PKG_VERSION"), "quota": quota },
     });
     println!(
         "{}",
@@ -244,8 +325,8 @@ fn emit_error(command: &str, error: &YtError) {
 
 fn command_name(tokens: &[String]) -> String {
     match tokens.first().map(|t| t.as_str()) {
-        Some(group @ ("auth" | "videos" | "comments")) => match tokens.get(1) {
-            Some(sub) if !sub.starts_with('-') => format!("{group}.{sub}"),
+        Some(group @ ("auth" | "videos" | "comments" | "playlists" | "playlist-items" | "captions" | "config")) => match tokens.get(1) {
+            Some(sub) if !sub.starts_with('-') => format!("{group}.{sub}").replace('-', "_"),
             _ => group.to_string(),
         },
         Some(other) => other.to_string(),
@@ -298,7 +379,7 @@ fn auth_login(yt: &YouTube, globals: &Globals, args: &Args) -> Result<Value, YtE
         .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     let actual_port = listener.local_addr()?.port();
     let redirect = format!("http://127.0.0.1:{actual_port}/");
-    let begin = yt.begin_auth(Some(&redirect))?;
+    let begin = yt.begin_auth_scoped(Some(&redirect), args.has("monetary-scope"))?;
     let url = begin["url"].as_str().unwrap_or("");
     eprintln!("Open this URL in your browser to authorize:\n{url}");
     let _ = open_browser(url);
@@ -356,7 +437,16 @@ fn open_browser(url: &str) -> std::io::Result<()> {
 
 type CmdResult = Result<(Value, String), YtError>;
 
-fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
+
+fn bool_flag(args: &Args, name: &str) -> Result<Option<bool>, Usage> {
+    match args.flags.get(name) {
+        None => Ok(None),
+        Some(None) => Ok(Some(true)),
+        Some(Some(v)) => yes_no(Some(v), name),
+    }
+}
+
+fn run(globals: &Globals, tokens: Vec<String>) -> Result<(CmdResult, Value), Usage> {
     let yt = YouTube::new(
         globals
             .config_dir
@@ -367,7 +457,7 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
     .map_err(|e| Usage(e.to_string()))?;
 
     let cmd_len = match tokens[0].as_str() {
-        "search" | "channel" => 1,
+        "search" | "channel" | "analytics" | "quota" => 1,
         _ => 2.min(tokens.len()),
     };
     let cmd: Vec<&str> = tokens.iter().take(cmd_len).map(|s| s.as_str()).collect();
@@ -397,14 +487,16 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
             );
             (v, human)
         }),
-        ["auth", "url"] => yt.begin_auth(None).map(|v| {
-            let human = format!(
-                "{}\n\n{}",
-                v["url"].as_str().unwrap_or(""),
-                v["instructions"].as_str().unwrap_or("")
-            );
-            (v, human)
-        }),
+        ["auth", "url"] => yt
+            .begin_auth_scoped(None, args.has("monetary-scope"))
+            .map(|v| {
+                let human = format!(
+                    "{}\n\n{}",
+                    v["url"].as_str().unwrap_or(""),
+                    v["instructions"].as_str().unwrap_or("")
+                );
+                (v, human)
+            }),
         ["auth", "complete"] => {
             let input = args.require_pos(0, "authorization code or redirect URL")?;
             yt.complete_auth(&input).map(|v| {
@@ -422,7 +514,7 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
         ["auth", "status"] => {
             let v = yt.auth_status();
             let human = format!(
-                "profile: {}\nconfig_dir: {}\nclient_secret: {}\nauthorized: {}",
+                "profile: {}\nconfig_dir: {}\nclient_secret: {}\nauthorized: {}\nanalytics_authorized: {}",
                 v["profile"].as_str().unwrap_or(""),
                 v["config_dir"].as_str().unwrap_or(""),
                 if v["client_secret_configured"].as_bool().unwrap_or(false) {
@@ -431,6 +523,7 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                     "missing (run: youtube-cli auth import <file>)"
                 },
                 v["authorized"].as_bool().unwrap_or(false),
+                v["analytics_authorized"].as_bool().unwrap_or(false),
             );
             Ok((v, human))
         }
@@ -441,6 +534,52 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                 let v = dry_run_value("auth logout", &globals.profile);
                 Ok((v, "Dry-run: pass --yes to delete the stored token.".to_string()))
             }
+        }
+        ["config", "defaults"] => {
+            let action = args.pos.first().map(|s| s.as_str()).unwrap_or("get");
+            match action {
+                "get" => {
+                    let v = yt.defaults_value();
+                    let human = format!(
+                        "defaults for profile '{}': {}",
+                        globals.profile, v["defaults"]
+                    );
+                    Ok((v, human))
+                }
+                "set" => {
+                    let patch = ProfileDefaults {
+                        language: args.flag("language").map(|s| s.to_string()),
+                        audio_language: args.flag("audio-language").map(|s| s.to_string()),
+                        category_id: args.flag("category").map(|s| s.to_string()),
+                        privacy: args.flag("privacy").map(|s| s.to_string()),
+                        made_for_kids: yes_no(args.flag("made-for-kids"), "made-for-kids")?,
+                        notify_subscribers: bool_flag(&args, "notify-subscribers")?,
+                    };
+                    yt.set_defaults(&patch).map(|v| {
+                        let human = format!(
+                            "defaults for profile '{}': {}",
+                            globals.profile, v["defaults"]
+                        );
+                        (v, human)
+                    })
+                }
+                other => {
+                    return Err(Usage(format!(
+                        "config defaults action must be get or set, got '{other}'"
+                    )))
+                }
+            }
+        }
+        ["quota"] => {
+            let v = yt.quota();
+            let human = format!(
+                "quota estimate {} (Pacific): uploads {}/100, searches {}/100, units {}/10000",
+                v["date_pacific"].as_str().unwrap_or(""),
+                v["uploads"]["used"].as_u64().unwrap_or(0),
+                v["searches"]["used"].as_u64().unwrap_or(0),
+                v["units"]["used"].as_u64().unwrap_or(0),
+            );
+            Ok((v, human))
         }
         ["channel"] => yt.channel().map(|v| {
             let human = format!(
@@ -453,8 +592,14 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
             (v, human)
         }),
         ["videos", "list"] => {
-            let limit = parse_limit(&args, 25)?;
-            yt.videos_list(limit, args.flag("page-token")).map(|v| {
+            let opts = VideosListOptions {
+                limit: parse_limit(&args, 25)?,
+                page_token: args.flag("page-token").map(|s| s.to_string()),
+                query: args.flag("query").map(|s| s.to_string()),
+                privacy: args.flag("privacy").map(|s| s.to_string()),
+                order: args.flag("order").unwrap_or("date").to_string(),
+            };
+            yt.videos_list(&opts).map(|v| {
                 let mut human = String::new();
                 if let Some(videos) = v["videos"].as_array() {
                     for video in videos {
@@ -470,14 +615,59 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
             })
         }
         ["videos", "get"] => {
+            if args.pos.is_empty() {
+                return Err(Usage("missing video id".into()));
+            }
+            let ids: Vec<String> = args
+                .pos
+                .iter()
+                .flat_map(|p| p.split(',').map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            yt.videos_get(&ids).map(|v| {
+                let human = if let Some(videos) = v["videos"].as_array() {
+                    videos
+                        .iter()
+                        .map(|video| {
+                            format!(
+                                "{}  [{}]  {}  views: {}",
+                                video["id"].as_str().unwrap_or(""),
+                                video["status"]["privacyStatus"].as_str().unwrap_or(""),
+                                video["snippet"]["title"].as_str().unwrap_or(""),
+                                video["statistics"]["viewCount"].as_str().unwrap_or("?"),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    format!(
+                        "{}\nhttps://www.youtube.com/watch?v={}\nprivacy: {}\nviews: {}",
+                        v["snippet"]["title"].as_str().unwrap_or(""),
+                        v["id"].as_str().unwrap_or(""),
+                        v["status"]["privacyStatus"].as_str().unwrap_or(""),
+                        v["statistics"]["viewCount"].as_str().unwrap_or("?"),
+                    )
+                };
+                (v, human)
+            })
+        }
+        ["videos", "status"] => {
             let id = args.require_pos(0, "video id")?;
-            yt.video_get(&id).map(|v| {
+            yt.video_status(&id).map(|v| {
                 let human = format!(
-                    "{}\nhttps://www.youtube.com/watch?v={}\nprivacy: {}\nviews: {}",
-                    v["snippet"]["title"].as_str().unwrap_or(""),
-                    v["id"].as_str().unwrap_or(""),
-                    v["status"]["privacyStatus"].as_str().unwrap_or(""),
-                    v["statistics"]["viewCount"].as_str().unwrap_or("?"),
+                    "{} [{}] upload: {} processing: {}{}{}",
+                    v["title"].as_str().unwrap_or(""),
+                    v["privacy_status"].as_str().unwrap_or(""),
+                    v["upload_status"].as_str().unwrap_or(""),
+                    v["processing_status"].as_str().unwrap_or(""),
+                    v["failure_reason"]
+                        .as_str()
+                        .map(|r| format!(" failure: {r}"))
+                        .unwrap_or_default(),
+                    v["rejection_reason"]
+                        .as_str()
+                        .map(|r| format!(" rejection: {r}"))
+                        .unwrap_or_default(),
                 );
                 (v, human)
             })
@@ -493,29 +683,54 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                         .map(|s| s.to_string_lossy().into_owned())
                 })
                 .unwrap_or_default();
+            let wait_timeout: Option<u64> = match args.flag("wait-timeout") {
+                None => None,
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| Usage(format!("--wait-timeout must be seconds, got '{v}'")))?,
+                ),
+            };
             let opts = UploadOptions {
                 title,
                 description: args.flag("description").unwrap_or("").to_string(),
                 tags: split_tags(args.flag("tags")).unwrap_or_default(),
-                category_id: args.flag("category").unwrap_or("22").to_string(),
-                privacy: args.flag("privacy").unwrap_or("private").to_string(),
-                made_for_kids: yes_no(args.flag("made-for-kids"), "made-for-kids")?
-                    .unwrap_or(false),
-                notify_subscribers: args.has("notify-subscribers"),
+                category_id: args.flag("category").map(|s| s.to_string()),
+                privacy: args.flag("privacy").map(|s| s.to_string()),
+                made_for_kids: yes_no(args.flag("made-for-kids"), "made-for-kids")?,
+                notify_subscribers: bool_flag(&args, "notify-subscribers")?,
                 thumbnail: args.flag("thumbnail").map(PathBuf::from),
+                language: args.flag("language").map(|s| s.to_string()),
+                audio_language: args.flag("audio-language").map(|s| s.to_string()),
+                publish_at: args.flag("publish-at").map(|s| s.to_string()),
+                synthetic_media: yes_no(args.flag("synthetic-media"), "synthetic-media")?,
+                paid_promotion: yes_no(args.flag("paid-promotion"), "paid-promotion")?,
+                playlist_id: args.flag("playlist-id").map(|s| s.to_string()),
+                wait_processed_secs: if args.has("wait-processed") || wait_timeout.is_some() {
+                    Some(wait_timeout.unwrap_or(600))
+                } else {
+                    None
+                },
             };
             let path = PathBuf::from(&file);
             if args.has("dry-run") {
                 yt.validate_upload(&path, &opts).map(|v| {
-                    let human = format!(
-                        "Dry-run OK: {} ({} bytes, {}) as '{}' [{}]; authorized: {}",
+                    let mut human = format!(
+                        "Dry-run {}: {} ({} bytes) as '{}' [{}]",
+                        if v["valid"].as_bool().unwrap_or(false) {
+                            "OK"
+                        } else {
+                            "FAILED"
+                        },
                         v["file"].as_str().unwrap_or(""),
                         v["size_bytes"].as_u64().unwrap_or(0),
-                        v["content_type"].as_str().unwrap_or(""),
-                        v["title"].as_str().unwrap_or(""),
-                        v["privacy"].as_str().unwrap_or(""),
-                        v["authorized"].as_bool().unwrap_or(false),
+                        v["effective"]["title"].as_str().unwrap_or(""),
+                        v["effective"]["privacy"].as_str().unwrap_or(""),
                     );
+                    if let Some(warnings) = v["warnings"].as_array() {
+                        for w in warnings {
+                            human.push_str(&format!("\nwarning: {}", w.as_str().unwrap_or("")));
+                        }
+                    }
                     (v, human)
                 })
             } else {
@@ -532,9 +747,10 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                 eprintln!();
                 uploaded.map(|v| {
                     let human = format!(
-                        "Uploaded: {} [{}]",
+                        "Uploaded: {} [{}] thumbnail_applied: {}",
                         v["url"].as_str().unwrap_or(""),
                         v["privacy_status"].as_str().unwrap_or(""),
+                        v["thumbnail_applied"].as_bool().unwrap_or(false),
                     );
                     (v, human)
                 })
@@ -549,6 +765,11 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                 category_id: args.flag("category").map(|s| s.to_string()),
                 privacy: args.flag("privacy").map(|s| s.to_string()),
                 made_for_kids: yes_no(args.flag("made-for-kids"), "made-for-kids")?,
+                language: args.flag("language").map(|s| s.to_string()),
+                audio_language: args.flag("audio-language").map(|s| s.to_string()),
+                publish_at: args.flag("publish-at").map(|s| s.to_string()),
+                synthetic_media: yes_no(args.flag("synthetic-media"), "synthetic-media")?,
+                paid_promotion: yes_no(args.flag("paid-promotion"), "paid-promotion")?,
             };
             if update.title.is_none()
                 && update.description.is_none()
@@ -556,10 +777,14 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                 && update.category_id.is_none()
                 && update.privacy.is_none()
                 && update.made_for_kids.is_none()
+                && update.language.is_none()
+                && update.audio_language.is_none()
+                && update.publish_at.is_none()
+                && update.synthetic_media.is_none()
+                && update.paid_promotion.is_none()
             {
                 return Err(Usage(
-                    "nothing to update: pass at least one of --title/--description/--tags/--category/--privacy/--made-for-kids"
-                        .into(),
+                    "nothing to update: pass at least one field flag (see --help)".into(),
                 ));
             }
             yt.video_update(&id, &update)
@@ -581,14 +806,106 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                 Ok((v, format!("Dry-run: pass --yes to delete video {id}.")))
             }
         }
+        ["playlists", "list"] => {
+            let limit = parse_limit(&args, 25)?;
+            yt.playlists_list(limit, args.flag("page-token")).map(|v| {
+                let mut human = String::new();
+                if let Some(playlists) = v["playlists"].as_array() {
+                    for playlist in playlists {
+                        human.push_str(&format!(
+                            "{}  [{}]  {} ({} items)\n",
+                            playlist["id"].as_str().unwrap_or(""),
+                            playlist["privacy_status"].as_str().unwrap_or(""),
+                            playlist["title"].as_str().unwrap_or(""),
+                            playlist["item_count"].as_u64().unwrap_or(0),
+                        ));
+                    }
+                }
+                (v, human.trim_end().to_string())
+            })
+        }
+        ["playlists", "create"] => {
+            let title = args
+                .flag("title")
+                .ok_or_else(|| Usage("missing --title".into()))?;
+            yt.playlist_create(
+                title,
+                args.flag("description").unwrap_or(""),
+                args.flag("privacy").unwrap_or("private"),
+            )
+            .map(|v| {
+                let human = format!(
+                    "Created playlist {} ({})",
+                    v["playlist"]["title"].as_str().unwrap_or(""),
+                    v["playlist"]["id"].as_str().unwrap_or(""),
+                );
+                (v, human)
+            })
+        }
+        ["playlists", "update"] => {
+            let id = args.require_pos(0, "playlist id")?;
+            yt.playlist_update(
+                &id,
+                args.flag("title"),
+                args.flag("description"),
+                args.flag("privacy"),
+            )
+            .map(|v| (v, format!("Updated playlist {id}")))
+        }
+        ["playlist-items", "list"] => {
+            let playlist_id = args.require_pos(0, "playlist id")?;
+            let limit = parse_limit(&args, 25)?;
+            yt.playlist_items_list(&playlist_id, limit, args.flag("page-token"))
+                .map(|v| {
+                    let mut human = String::new();
+                    if let Some(items) = v["items"].as_array() {
+                        for item in items {
+                            human.push_str(&format!(
+                                "{}  {}  {}\n",
+                                item["position"].as_u64().unwrap_or(0),
+                                item["video_id"].as_str().unwrap_or(""),
+                                item["title"].as_str().unwrap_or(""),
+                            ));
+                        }
+                    }
+                    (v, human.trim_end().to_string())
+                })
+        }
+        ["playlist-items", "add"] => {
+            let playlist_id = args.require_pos(0, "playlist id")?;
+            let video_id = args.require_pos(1, "video id")?;
+            let position: Option<u64> = match args.flag("position") {
+                None => None,
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| Usage(format!("--position must be a number, got '{v}'")))?,
+                ),
+            };
+            yt.playlist_item_add(&playlist_id, &video_id, position)
+                .map(|v| (v, format!("Added {video_id} to playlist {playlist_id}")))
+        }
+        ["playlist-items", "remove"] => {
+            let item_id = args.require_pos(0, "playlist item id")?;
+            if args.has("yes") {
+                yt.playlist_item_remove(&item_id)
+                    .map(|v| (v, format!("Removed playlist item {item_id}")))
+            } else {
+                let v = dry_run_value("playlist-items remove", &item_id);
+                Ok((
+                    v,
+                    format!("Dry-run: pass --yes to remove playlist item {item_id}."),
+                ))
+            }
+        }
         ["comments", "list"] => {
-            let video_id = args.require_pos(0, "video id")?;
             let limit = parse_limit(&args, 20)?;
             yt.comments_list(
-                &video_id,
+                args.pos.first().map(|s| s.as_str()),
                 limit,
                 args.flag("order").unwrap_or("time"),
                 args.flag("page-token"),
+                args.flag("moderation-status"),
+                args.flag("search-terms"),
             )
             .map(|v| {
                 let mut human = String::new();
@@ -647,31 +964,109 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
             yt.comment_moderate(&id, status, args.has("ban-author"))
                 .map(|v| (v, format!("Comment {id} -> {status}")))
         }
+        ["captions", "list"] => {
+            let video_id = args.require_pos(0, "video id")?;
+            yt.captions_list(&video_id).map(|v| {
+                let mut human = String::new();
+                if let Some(captions) = v["captions"].as_array() {
+                    for caption in captions {
+                        human.push_str(&format!(
+                            "{}  {}  {} draft: {}\n",
+                            caption["id"].as_str().unwrap_or(""),
+                            caption["language"].as_str().unwrap_or(""),
+                            caption["name"].as_str().unwrap_or(""),
+                            caption["is_draft"].as_bool().unwrap_or(false),
+                        ));
+                    }
+                }
+                (v, human.trim_end().to_string())
+            })
+        }
+        ["captions", "upload"] => {
+            let video_id = args.require_pos(0, "video id")?;
+            let file = args.require_pos(1, "caption file")?;
+            let language = args
+                .flag("language")
+                .ok_or_else(|| Usage("missing --language".into()))?;
+            yt.captions_upload(
+                &video_id,
+                &PathBuf::from(&file),
+                language,
+                args.flag("name"),
+                args.has("draft"),
+            )
+            .map(|v| (v, format!("Captions uploaded for {video_id}")))
+        }
+        ["captions", "delete"] => {
+            let id = args.require_pos(0, "caption id")?;
+            if args.has("yes") {
+                yt.captions_delete(&id)
+                    .map(|v| (v, format!("Deleted caption {id}")))
+            } else {
+                let v = dry_run_value("captions delete", &id);
+                Ok((v, format!("Dry-run: pass --yes to delete caption {id}.")))
+            }
+        }
         ["search", ..] => {
             let limit = parse_limit(&args, 10)?;
             let query = args.pos.join(" ");
-            if query.trim().is_empty() {
-                return Err(Usage("missing search query".into()));
-            }
-            yt.search(&query, limit, args.flag("page-token"))
-                .map(|v| {
-                    let mut human = String::new();
-                    if let Some(results) = v["results"].as_array() {
-                        for r in results {
-                            human.push_str(&format!(
-                                "{}  {} ({})\n",
-                                r["id"].as_str().unwrap_or(""),
-                                r["title"].as_str().unwrap_or(""),
-                                r["channel_title"].as_str().unwrap_or(""),
-                            ));
-                        }
+            yt.search(
+                &query,
+                limit,
+                args.flag("page-token"),
+                args.flag("channel-id"),
+                args.has("mine"),
+                args.flag("order").unwrap_or("relevance"),
+            )
+            .map(|v| {
+                let mut human = String::new();
+                if let Some(results) = v["results"].as_array() {
+                    for r in results {
+                        human.push_str(&format!(
+                            "{}  {} ({})\n",
+                            r["id"].as_str().unwrap_or(""),
+                            r["title"].as_str().unwrap_or(""),
+                            r["channel_title"].as_str().unwrap_or(""),
+                        ));
                     }
-                    (v, human.trim_end().to_string())
-                })
+                }
+                (v, human.trim_end().to_string())
+            })
+        }
+        ["analytics"] => {
+            let opts = AnalyticsOptions {
+                preset: args.flag("preset").map(|s| s.to_string()),
+                video_id: args.flag("video-id").map(|s| s.to_string()),
+                start_date: args.flag("start-date").map(|s| s.to_string()),
+                end_date: args.flag("end-date").map(|s| s.to_string()),
+                metrics: args.flag("metrics").map(|s| s.to_string()),
+                dimensions: args.flag("dimensions").map(|s| s.to_string()),
+                filters: args.flag("filters").map(|s| s.to_string()),
+                sort: args.flag("sort").map(|s| s.to_string()),
+                max_results: match args.flag("limit") {
+                    None => None,
+                    Some(v) => Some(
+                        v.parse()
+                            .map_err(|_| Usage(format!("--limit must be a number, got '{v}'")))?,
+                    ),
+                },
+            };
+            yt.analytics(&opts).map(|v| {
+                let human = format!(
+                    "analytics {} {}..{} metrics: {}\nrows: {}",
+                    v["preset"].as_str().unwrap_or(""),
+                    v["start_date"].as_str().unwrap_or(""),
+                    v["end_date"].as_str().unwrap_or(""),
+                    v["metrics"].as_str().unwrap_or(""),
+                    v["rows"],
+                );
+                (v, human)
+            })
         }
         _ => return Err(Usage("unknown command".into())),
     };
-    Ok(result)
+    let quota = yt.quota_summary();
+    Ok((result, quota))
 }
 
 fn main() -> ExitCode {
@@ -681,7 +1076,7 @@ fn main() -> ExitCode {
         || argv.iter().any(|a| a == "--help" || a == "-h" || a == "help")
     {
         if json_requested && !argv.is_empty() {
-            emit_ok("help", &json!({ "help": HELP }));
+            emit_ok("help", &json!({ "help": HELP }), None);
         } else {
             print!("{HELP}");
         }
@@ -692,6 +1087,7 @@ fn main() -> ExitCode {
             emit_ok(
                 "version",
                 &json!({ "name": "youtube-cli", "version": env!("CARGO_PKG_VERSION") }),
+                None,
             );
         } else {
             println!("{VERSION}");
@@ -706,6 +1102,7 @@ fn main() -> ExitCode {
                     "youtube-cli",
                     &YtError::new("usage_error", msg)
                         .with_hint("Run `youtube-cli --help` for usage."),
+                    None,
                 );
             } else {
                 eprintln!("error: {msg}\n\n{HELP}");
@@ -719,17 +1116,17 @@ fn main() -> ExitCode {
     }
     let command = command_name(&tokens);
     match run(&globals, tokens) {
-        Ok(Ok((value, human))) => {
+        Ok((Ok((value, human)), quota)) => {
             if globals.json {
-                emit_ok(&command, &value);
+                emit_ok(&command, &value, Some(&quota));
             } else {
                 println!("{human}");
             }
             ExitCode::from(0)
         }
-        Ok(Err(e)) => {
+        Ok((Err(e), quota)) => {
             if globals.json {
-                emit_error(&command, &e);
+                emit_error(&command, &e, Some(&quota));
             } else {
                 eprintln!("error: {}", e.message);
                 if let Some(hint) = &e.hint {
@@ -744,6 +1141,7 @@ fn main() -> ExitCode {
                     &command,
                     &YtError::new("usage_error", msg)
                         .with_hint("Run `youtube-cli --help` for usage."),
+                    None,
                 );
             } else {
                 eprintln!("error: {msg}\n\n{HELP}");
