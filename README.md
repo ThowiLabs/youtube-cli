@@ -7,12 +7,28 @@ from the terminal or from scripts. Single static binary, no SDK, no
 runtime dependencies. The same code is available as the
 `youtube_core` library for other Rust projects.
 
-## Build
+## Install
+
+Download the binary for your platform from
+[GitHub Releases](https://github.com/ThowiLabs/youtube-cli/releases)
+and verify it against `SHA256SUMS`:
+
+| Asset | Platform |
+| --- | --- |
+| `youtube-cli-<version>-linux-amd64` | Linux x86-64, static musl |
+| `youtube-cli-<version>-linux-arm64` | Linux ARM64, static musl |
+| `youtube-cli-<version>-windows-amd64.exe` | Windows x86-64, system DLLs only |
+| `youtube-cli-<version>-windows-arm64.exe` | Windows ARM64, system DLLs only |
+
+Or build from source:
 
 ```sh
 ./scripts/build.sh        # cargo build --release + size/sha256
 # binary: target/release/youtube-cli
 ```
+
+`youtube-cli --version` prints the version; `--help` is the
+full command reference.
 
 ## Setup
 
@@ -82,6 +98,58 @@ youtube-cli search rust tutorial --limit 5
   profile, sharing one `client_secret.json`. Config dir can be moved
   with `--config-dir <dir>` or `YOUTUBE_CLI_HOME`.
 
+## Command reference
+
+Global flags, anywhere on the command line: `--json`,
+`--config-dir <dir>`, `--profile <name>`, `--help`, `--version`.
+
+| Command | What it does |
+| --- | --- |
+| `auth import <file> [--force]` | Store the OAuth client JSON |
+| `auth login [--port <n>]` | Authorize via local loopback (desktop) |
+| `auth url` | Print consent URL (server/headless) |
+| `auth complete <code-or-url>` | Finish authorization from redirect URL |
+| `auth status` | Configuration and authorization state |
+| `auth logout [--yes]` | Delete stored token (dry-run without `--yes`) |
+| `channel` | Your channel details |
+| `videos list [--limit N] [--page-token T]` | List your uploads |
+| `videos get <video-id>` | One video's metadata and status |
+| `videos upload <file> --title T [...]` | Resumable upload (see `--help`) |
+| `videos update <video-id> [...]` | Edit metadata/privacy, preserves the rest |
+| `videos thumbnail <video-id> <image>` | Set custom thumbnail (JPEG/PNG, max 2 MB) |
+| `videos delete <video-id> [--yes]` | Delete (dry-run without `--yes`) |
+| `comments list <video-id> [--limit N] [--order time\|relevance]` | Comment threads |
+| `comments add <video-id> --text "..."` | Top-level comment |
+| `comments reply <comment-id> --text "..."` | Reply to a comment |
+| `comments edit <comment-id> --text "..."` | Edit your own comment |
+| `comments delete <comment-id> [--yes]` | Delete (dry-run without `--yes`) |
+| `comments moderate <comment-id> --status published\|heldForReview\|rejected [--ban-author]` | Moderate a comment |
+| `search <query...> [--limit N] [--page-token T]` | Search YouTube |
+
+Upload options: `--description`, `--tags a,b,c`, `--category <id>`
+(default 22, People & Blogs; 28 is Science & Technology),
+`--privacy public|unlisted|private` (default `private`),
+`--made-for-kids yes|no`, `--notify-subscribers`,
+`--thumbnail <image>`, `--dry-run` (validate without uploading).
+If the thumbnail fails after a successful upload, the result JSON
+includes `thumbnail_error`; the video still exists.
+
+## Configuration
+
+Config dir resolution: `--config-dir`, else `$YOUTUBE_CLI_HOME`,
+else `~/.config/youtube-cli`.
+
+```text
+<config-dir>/
+  client_secret.json          # OAuth client, mode 600, never in git
+  profiles/
+    default/token.json        # refresh token, mode 600
+    <name>/token.json         # one per --profile
+```
+
+Profiles let several channels share one client JSON. Access tokens
+are refreshed automatically; you authorize once per profile.
+
 ## Quota
 
 Per Google Cloud project and day: 100 uploads (`videos.insert`) and
@@ -110,6 +178,42 @@ Every operation returns `serde_json::Value`.
 `plugins/youtube/` in the ThowiShell repo wraps this binary as MCP
 tools (`youtube_*`) for use on Dex, pointing `--config-dir` at the
 plugin data dir. It is a consumer of the CLI, not a requirement.
+
+## Troubleshooting
+
+- **`invalid_grant`** — refresh token expired or revoked, usually
+  the Testing-mode 7-day expiry. Publish the consent screen
+  (Google Auth Platform → Audience → Publish app) and re-authorize
+  once. The client JSON itself never expires.
+- **`quotaExceeded`** — a daily bucket is spent; wait for the
+  Pacific-midnight reset.
+- **403 creating a comment** — the video is private; YouTube does
+  not allow comment threads there. Not an auth failure.
+- **Thumbnail rejected** — must be JPEG or PNG, at most 2 MB;
+  validated locally before any quota is spent.
+- **Wrong channel after authorizing** — a different brand account
+  was picked on Google's consent screen. Re-authorize and pick the
+  right channel, or keep channels in separate `--profile`s.
+- **A reply/edit does not show immediately** — comment visibility
+  is eventually consistent; wait a few seconds and re-list before
+  posting again.
+
+## Releases and versioning
+
+`Cargo.toml` version is the single source of truth and the git tag
+is `v<version>`. Bump the version, commit, push (CI green), then run
+the Release workflow with that version or push the matching tag:
+it builds the four platform binaries, creates the tag and publishes
+the release with `SHA256SUMS`. No prereleases, and a published
+version cannot be released again. The Rust toolchain is pinned in
+the workflows. Full process: `context/02-releases.md`.
+
+## Documentation map
+
+- `README.md` — this file, for users.
+- `SKILL.md` — instructions for AI agents using the tool.
+- `AGENTS.md` — rules for agents/contributors changing the code.
+- `context/` — project decisions and release process.
 
 ## License
 
