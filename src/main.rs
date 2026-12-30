@@ -74,11 +74,11 @@ Notes: default privacy on upload is private; category 22 is
 People & Blogs. Vertical videos up to 3 minutes become Shorts
 automatically. Exit codes: 0 ok, 1 error, 2 usage.
 With --json, stdout is one envelope object:
-  {"ok": true, "command": "videos.list", "data": {...},
-   "meta": {"version": "x.y.z"}}
-  {"ok": false, "command": "...", "error": {"code": "quota_exceeded",
-   "message": "...", "http_status": 403, "reason": "quotaExceeded",
-   "retryable": false, "hint": "..."}, "meta": {...}}
+  {\"ok\": true, \"command\": \"videos.list\", \"data\": {...},
+   \"meta\": {\"version\": \"x.y.z\"}}
+  {\"ok\": false, \"command\": \"...\", \"error\": {\"code\": \"quota_exceeded\",
+   \"message\": \"...\", \"http_status\": 403, \"reason\": \"quotaExceeded\",
+   \"retryable\": false, \"hint\": \"...\"}, \"meta\": {...}}
 Error codes are stable for scripts: quota_exceeded, rate_limited,
 auth_expired, not_authorized, unauthorized, forbidden, not_found,
 invalid_argument, invalid_request, usage_error, network_error,
