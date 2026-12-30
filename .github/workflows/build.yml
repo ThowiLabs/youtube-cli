@@ -21,8 +21,9 @@ on:
         required: false
         default: ""
 
-permissions:
-  contents: write
+# No permissions block here: the reusable workflow inherits the
+# caller's token permissions (CI: read, Release: write). Declaring
+# write here makes CI fail at startup because its caller is read-only.
 
 env:
   RUST_VERSION: "1.99.1"
