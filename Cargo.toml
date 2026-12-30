@@ -1,0 +1,25 @@
+[package]
+name = "youtube-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "YouTube Data API v3 CLI and library: OAuth, resumable uploads, videos and comments. Static, no SDK."
+repository = "https://github.com/ThowiLabs/youtube-cli"
+
+[lib]
+name = "youtube_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "youtube-cli"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+serde_json = "1.0"
+sha2 = "0.10"
+getrandom = "0.3"
+
+[profile.release]
+strip = true

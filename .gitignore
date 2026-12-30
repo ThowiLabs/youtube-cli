@@ -1,0 +1,9 @@
+/target
+client_secret.json
+token.json
+pending_auth.json
+profiles/
+*.mp4
+*.mov
+*.mkv
+*.webm
