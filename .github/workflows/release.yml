@@ -8,7 +8,9 @@ name: Release
 #   2. Tag: bump the version in Cargo.toml, commit, then push the
 #      matching v<version> tag.
 # The version in Cargo.toml is the single source of truth; a mismatch
-# fails the build. No prereleases. See context/02-releases.md.
+# fails the build. No prereleases. The release is created as a draft,
+# binaries upload straight to it, and it is published only after all
+# four builds and the checksums are in. See context/02-releases.md.
 
 on:
   workflow_dispatch:
@@ -28,24 +30,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
-    with:
-      version: ${{ inputs.version }}
-
-  release:
-    needs: build
+  prepare:
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Resolve tag
+      - name: Resolve tag and create draft release
         id: tag
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          version="$cargo_version"
           if [ -n "$INPUT_VERSION" ]; then
             version="${INPUT_VERSION#v}"
           elif [ "${GITHUB_REF#refs/tags/}" != "$GITHUB_REF" ]; then
@@ -55,30 +56,61 @@ jobs:
             echo "::error::Version '$version' is not X.Y.Z"
             exit 1
           fi
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if [ "$version" != "$cargo_version" ]; then
+            echo "::error::Release version $version does not match Cargo.toml version $cargo_version. Bump Cargo.toml in a commit before releasing."
+            exit 1
+          fi
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Publish release and tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          ls -lh dist
-          (cd dist && sha256sum youtube-cli-* > SHA256SUMS && cat SHA256SUMS)
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::Release $TAG already exists. Bump the version in Cargo.toml for a new release."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft > /tmp/is_draft 2>/dev/null; then
+            if [ "$(cat /tmp/is_draft)" = "true" ]; then
+              echo "Reusing existing draft release $tag"
+              exit 0
+            fi
+            echo "::error::Release $tag is already published. Bump the version in Cargo.toml for a new release."
             exit 1
           fi
           # On manual dispatch this also creates and pushes the tag
-          # pointing at the exact commit that was built. On tag push
-          # the tag already exists and is reused.
-          gh release create "$TAG" dist/* \
+          # pointing at the exact commit being built. On tag push the
+          # tag already exists and is reused.
+          gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "youtube-cli $TAG" \
-            --generate-notes
+            --title "youtube-cli $tag" \
+            --generate-notes \
+            --draft
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      release_tag: ${{ needs.prepare.outputs.tag }}
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checksums and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'youtube-cli-*' --dir dist
+          ls -lh dist
+          count="$(ls dist | wc -l)"
+          if [ "$count" -ne 4 ]; then
+            echo "::error::Expected 4 binaries in release $TAG, found $count"
+            exit 1
+          fi
+          (cd dist && sha256sum youtube-cli-* > SHA256SUMS && cat SHA256SUMS)
+          gh release upload "$TAG" dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft,url,assets \
+            --jq '{tag: .tagName, draft: .isDraft, url: .url, assets: [.assets[].name]}'

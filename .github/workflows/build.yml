@@ -15,9 +15,14 @@ on:
         type: string
         required: false
         default: ""
+      release_tag:
+        description: "When set, upload the binary directly to this GitHub Release"
+        type: string
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   RUST_VERSION: "1.99.1"
@@ -177,8 +182,13 @@ jobs:
             fi
           fi
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: youtube-cli-${{ matrix.asset }}
-          path: dist/*
-          if-no-files-found: error
+      # No actions/upload-artifact: it fails on this account's
+      # private repos. Release builds upload straight to the
+      # (draft) GitHub Release instead; CI just builds and verifies.
+      - name: Upload binary to release
+        if: inputs.release_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
