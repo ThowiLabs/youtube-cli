@@ -66,7 +66,7 @@ command reference.
 5. Set profile defaults, e.g.
    `config defaults set --language es --audio-language es --category 25`.
 
-**Reauthorization for analytics:** profiles authorized before 0.3.0
+**Reauthorization for analytics:** profiles authorized before 0.3.1
 lack `yt-analytics.readonly`. `analytics` then fails with code
 `insufficient_scope` and a hint; everything else keeps working.
 The user must re-authorize once (`auth url`/`auth login`, same
@@ -91,13 +91,13 @@ envelope.
 
 ```json
 {"ok": true, "command": "videos.list", "data": {...},
- "meta": {"version": "0.3.0", "quota": {"uploads_used": 1, "units_used": 42}}}
+ "meta": {"version": "0.3.1", "quota": {"uploads_used": 1, "units_used": 42}}}
 {"ok": false, "command": "videos.upload",
  "error": {"code": "quota_exceeded", "message": "...",
            "api_message": "<raw Google message>",
            "http_status": 403, "reason": "quotaExceeded",
            "retryable": false, "hint": "Quota resets at midnight Pacific..."},
- "meta": {"version": "0.3.0", "quota": {...}}}
+ "meta": {"version": "0.3.1", "quota": {...}}}
 ```
 
 Always parse the envelope: check `ok`, read payload from `data`,
@@ -223,7 +223,7 @@ dry-run by default), `youtube_videos_list` (query/privacy/order),
   value clears a field (`--language=`).
 - **Thumbnail compression:** over 2 MB is auto-compressed
   (Pillow/ffmpeg) to at most 1280x720 JPEG; the result reports
-  `thumbnail_applied` and `thumbnail_compressed`. Dry-run warns
+  `thumbnail_applied` (the thumbnail is set after processing finishes, so auto-generated frames cannot overwrite it; requesting a thumbnail implies waiting for processing) and `thumbnail_compressed`. Dry-run warns
   when compression will happen.
 
 Facts that matter:

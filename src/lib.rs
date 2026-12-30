@@ -2250,14 +2250,42 @@ impl YouTube {
         let id = result["id"].as_str().unwrap_or("").to_string();
         result["thumbnail_requested"] = json!(prepared_thumbnail.is_some());
         result["thumbnail_applied"] = json!(false);
+        // Set the thumbnail only after processing finishes: setting it
+        // while YouTube is still processing lets the auto-generated
+        // frames overwrite the custom thumbnail (seen in production
+        // with Shorts). A requested thumbnail therefore implies
+        // waiting for processing, up to the wait timeout.
+        let wait_secs = eff
+            .wait_processed_secs
+            .or_else(|| prepared_thumbnail.map(|_| 600));
+        let mut processing_done = wait_secs.is_none();
+        if let Some(timeout_secs) = wait_secs {
+            let processing = self.wait_processed(&id, timeout_secs);
+            if let Some(privacy) = processing["privacy_status"].as_str() {
+                result["privacy_status"] = json!(privacy);
+            }
+            processing_done = !processing["timed_out"].as_bool().unwrap_or(true);
+            result["processing"] = processing;
+        }
         if let Some(prepared) = prepared_thumbnail {
-            match self.set_thumbnail_bytes(&id, prepared) {
-                Ok(th) => {
-                    result["thumbnail_applied"] = json!(true);
-                    result["thumbnail_compressed"] = json!(prepared.compressed);
-                    result["thumbnail"] = th["thumbnails"].clone();
+            if processing_done {
+                match self.set_thumbnail_bytes(&id, prepared) {
+                    Ok(th) => {
+                        result["thumbnail_applied"] = json!(true);
+                        result["thumbnail_compressed"] = json!(prepared.compressed);
+                        result["thumbnail"] = th["thumbnails"].clone();
+                    }
+                    Err(e) => result["thumbnail_error"] = e.to_json(),
                 }
-                Err(e) => result["thumbnail_error"] = e.to_json(),
+            } else {
+                result["thumbnail_error"] = YtError::new(
+                    "processing_timeout",
+                    "video is still processing; thumbnail was not set yet",
+                )
+                .with_hint(
+                    "Set it once processing finishes: youtube-cli videos thumbnail <video-id> <image>",
+                )
+                .to_json();
             }
         }
         if let Some(playlist_id) = &eff.playlist_id {
@@ -2276,12 +2304,6 @@ impl YouTube {
                     });
                     result["playlist_error"] = e.to_json();
                 }
-            }
-        }
-        if let Some(timeout_secs) = eff.wait_processed_secs {
-            result["processing"] = self.wait_processed(&id, timeout_secs);
-            if let Some(privacy) = result["processing"]["privacy_status"].as_str() {
-                result["privacy_status"] = json!(privacy);
             }
         }
         result["publish_at"] = json!(eff.publish_at);

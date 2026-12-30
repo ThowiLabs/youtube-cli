@@ -1,6 +1,6 @@
 [package]
 name = "youtube-cli"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 description = "YouTube Data API v3 CLI and library: OAuth, resumable uploads, videos and comments. Static, no SDK."

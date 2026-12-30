@@ -68,7 +68,7 @@ command reference.
    `yt-analytics.readonly`. Add `--monetary-scope` to `auth login`
    or `auth url` to also request
    `yt-analytics-monetary.readonly` (revenue metrics, monetized
-   channels only). **Profiles authorized before 0.3.0 do not have
+   channels only). **Profiles authorized before 0.3.1 do not have
    the analytics scope**: re-authorize once with the same flow;
    until then `analytics` fails with code `insufficient_scope` and
    a hint, and everything else keeps working. `auth status` shows
@@ -162,7 +162,7 @@ youtube-cli quota                                 # local quota estimate
   including `failure_reason` / `rejection_reason`, instead of
   claiming success while YouTube is still processing.
 - The upload result confirms `id`, `url`, `privacy_status`,
-  `thumbnail_applied` (and `thumbnail_error` if it failed),
+  `thumbnail_applied` (the thumbnail is set after processing finishes, so auto-generated frames cannot overwrite it; requesting a thumbnail implies waiting for processing) (and `thumbnail_error` if it failed),
   playlist result (`playlist.added` / `playlist_error`), processing
   state when waited, and `quota_estimate`.
 - Destructive commands (`videos delete`, `comments delete`,
@@ -181,7 +181,7 @@ stderr. That makes the CLI safe to drive from scripts and plugins:
 
 ```json
 {"ok": true, "command": "videos.list", "data": { "...": "..." },
- "meta": {"version": "0.3.0", "quota": {"uploads_used": 1, "...": "..."}}}
+ "meta": {"version": "0.3.1", "quota": {"uploads_used": 1, "...": "..."}}}
 ```
 
 ```json
@@ -192,7 +192,7 @@ stderr. That makes the CLI safe to drive from scripts and plugins:
            "http_status": 403, "reason": "quotaExceeded",
            "retryable": false,
            "hint": "Quota resets at midnight Pacific. Retrying before then will not help; uploads (100/day) and search (100/day) have their own buckets."},
- "meta": {"version": "0.3.0", "quota": { "...": "..." }}}
+ "meta": {"version": "0.3.1", "quota": { "...": "..." }}}
 ```
 
 Branch on `error.code`, never on message text. `reason` and
