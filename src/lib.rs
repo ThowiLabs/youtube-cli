@@ -1169,6 +1169,22 @@ impl YouTube {
         }))
     }
 
+    pub fn comment_update(&self, id: &str, text: &str) -> Result<Value> {
+        if text.trim().is_empty() {
+            return err("comment text is required");
+        }
+        let body = json!({
+            "id": id,
+            "snippet": { "textOriginal": text }
+        });
+        let v = self.api("PUT", "/comments", &[("part", "snippet".into())], Some(body))?;
+        Ok(json!({
+            "edited": true,
+            "id": v["id"].as_str(),
+            "text": v["snippet"]["textOriginal"].as_str(),
+        }))
+    }
+
     pub fn comment_delete(&self, id: &str) -> Result<Value> {
         self.api("DELETE", "/comments", &[("id", id.into())], None)?;
         Ok(json!({ "deleted": true, "id": id }))

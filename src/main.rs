@@ -62,6 +62,7 @@ COMMENTS:
         [--page-token <t>]
     comments add <video-id> --text <text>
     comments reply <comment-id> --text <text>
+    comments edit <comment-id> --text <text>
     comments delete <comment-id> [--yes] (dry-run without --yes)
     comments moderate <comment-id> --status published|heldForReview|rejected
         [--ban-author]
@@ -574,6 +575,14 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                 .ok_or_else(|| Usage("missing --text".into()))?;
             yt.comment_reply(&parent_id, text)
                 .map(|v| (v, "Reply posted.".to_string()))
+        }
+        ["comments", "edit"] => {
+            let id = args.require_pos(0, "comment id")?;
+            let text = args
+                .flag("text")
+                .ok_or_else(|| Usage("missing --text".into()))?;
+            yt.comment_update(&id, text)
+                .map(|v| (v, format!("Edited comment {id}")))
         }
         ["comments", "delete"] => {
             let id = args.require_pos(0, "comment id")?;

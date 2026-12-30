@@ -66,6 +66,7 @@ youtube-cli videos delete <video-id>            # dry-run; add --yes
 youtube-cli comments list <video-id>
 youtube-cli comments add <video-id> --text "First!"
 youtube-cli comments reply <comment-id> --text "Thanks"
+youtube-cli comments edit <comment-id> --text "Corrected text"
 youtube-cli comments moderate <comment-id> --status heldForReview
 youtube-cli search rust tutorial --limit 5
 ```
