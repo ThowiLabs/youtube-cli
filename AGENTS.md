@@ -14,8 +14,10 @@ Guidance for AI agents and contributors working on this repo.
 - Safety invariants: uploads default to private, destructive
   commands dry-run without `--yes`, secrets and tokens never in
   git or logs, config files mode 600 on Unix.
-- `--json` output and exit codes (0 ok, 1 error, 2 usage) are a
-  public contract; do not break them silently.
+- The `--json` envelope (`ok`/`command`/`data`/`error`/`meta`),
+  stable error codes, and exit codes (0 ok, 1 error, 2 usage) are
+  a public contract for scripts and the ThowiShell plugin; do not
+  break them silently. Breaking changes bump the minor version.
 - Versioning: `Cargo.toml` is the source of truth, tag is
   `v<version>`, no prereleases, Rust toolchain pinned in the
   workflows. See `context/02-releases.md` before releasing.

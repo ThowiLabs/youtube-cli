@@ -12,7 +12,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use youtube_core::{default_config_dir, UploadOptions, VideoUpdate, YouTube};
+use youtube_core::{default_config_dir, UploadOptions, VideoUpdate, YtError, YouTube};
 
 const VERSION: &str = concat!("youtube-cli ", env!("CARGO_PKG_VERSION"));
 
@@ -73,6 +73,16 @@ SEARCH:
 Notes: default privacy on upload is private; category 22 is
 People & Blogs. Vertical videos up to 3 minutes become Shorts
 automatically. Exit codes: 0 ok, 1 error, 2 usage.
+With --json, stdout is one envelope object:
+  {"ok": true, "command": "videos.list", "data": {...},
+   "meta": {"version": "x.y.z"}}
+  {"ok": false, "command": "...", "error": {"code": "quota_exceeded",
+   "message": "...", "http_status": 403, "reason": "quotaExceeded",
+   "retryable": false, "hint": "..."}, "meta": {...}}
+Error codes are stable for scripts: quota_exceeded, rate_limited,
+auth_expired, not_authorized, unauthorized, forbidden, not_found,
+invalid_argument, invalid_request, usage_error, network_error,
+api_unavailable, api_error, io_error, invalid_config.
 ";
 
 struct Globals {
@@ -197,14 +207,49 @@ fn extract_globals(argv: Vec<String>) -> Result<(Globals, Vec<String>), Usage> {
     Ok((globals, rest))
 }
 
-fn emit(globals: &Globals, value: &Value, human: String) {
-    if globals.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
-        );
-    } else {
-        println!("{human}");
+/// Stable JSON envelope for scripts and plugins. With `--json`,
+/// stdout carries exactly one JSON object:
+/// success: {"ok": true,  "command": "videos.list", "data": {...},
+///           "meta": {"version": "x.y.z"}}
+/// failure: {"ok": false, "command": "videos.list",
+///           "error": {"code": "quota_exceeded", "message": "...",
+///                     "http_status": 403, "reason": "quotaExceeded",
+///                     "retryable": false, "hint": "..."}}
+/// Progress and human diagnostics stay on stderr.
+fn emit_ok(command: &str, value: &Value) {
+    let envelope = json!({
+        "ok": true,
+        "command": command,
+        "data": value,
+        "meta": { "version": env!("CARGO_PKG_VERSION") },
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "{}".into())
+    );
+}
+
+fn emit_error(command: &str, error: &YtError) {
+    let envelope = json!({
+        "ok": false,
+        "command": command,
+        "error": error.to_json(),
+        "meta": { "version": env!("CARGO_PKG_VERSION") },
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "{}".into())
+    );
+}
+
+fn command_name(tokens: &[String]) -> String {
+    match tokens.first().map(|t| t.as_str()) {
+        Some(group @ ("auth" | "videos" | "comments")) => match tokens.get(1) {
+            Some(sub) if !sub.starts_with('-') => format!("{group}.{sub}"),
+            _ => group.to_string(),
+        },
+        Some(other) => other.to_string(),
+        None => "youtube-cli".to_string(),
     }
 }
 
@@ -244,7 +289,7 @@ fn dry_run_value(action: &str, id: &str) -> Value {
     })
 }
 
-fn auth_login(yt: &YouTube, globals: &Globals, args: &Args) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+fn auth_login(yt: &YouTube, globals: &Globals, args: &Args) -> Result<Value, YtError> {
     let port: u16 = match args.flag("port") {
         None => 0,
         Some(v) => v.parse().map_err(|_| format!("--port must be a number, got '{v}'"))?,
@@ -309,7 +354,7 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-type CmdResult = Result<(Value, String), Box<dyn std::error::Error + Send + Sync>>;
+type CmdResult = Result<(Value, String), YtError>;
 
 fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
     let yt = YouTube::new(
@@ -631,20 +676,40 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    let json_requested = argv.iter().any(|a| a == "--json");
     if argv.is_empty()
         || argv.iter().any(|a| a == "--help" || a == "-h" || a == "help")
     {
-        print!("{HELP}");
+        if json_requested && !argv.is_empty() {
+            emit_ok("help", &json!({ "help": HELP }));
+        } else {
+            print!("{HELP}");
+        }
         return ExitCode::from(0);
     }
     if argv.iter().any(|a| a == "--version" || a == "-V" || a == "version") {
-        println!("{VERSION}");
+        if json_requested {
+            emit_ok(
+                "version",
+                &json!({ "name": "youtube-cli", "version": env!("CARGO_PKG_VERSION") }),
+            );
+        } else {
+            println!("{VERSION}");
+        }
         return ExitCode::from(0);
     }
     let (globals, tokens) = match extract_globals(argv) {
         Ok(v) => v,
         Err(Usage(msg)) => {
-            eprintln!("error: {msg}\n\n{HELP}");
+            if json_requested {
+                emit_error(
+                    "youtube-cli",
+                    &YtError::new("usage_error", msg)
+                        .with_hint("Run `youtube-cli --help` for usage."),
+                );
+            } else {
+                eprintln!("error: {msg}\n\n{HELP}");
+            }
             return ExitCode::from(2);
         }
     };
@@ -652,24 +717,37 @@ fn main() -> ExitCode {
         print!("{HELP}");
         return ExitCode::from(2);
     }
+    let command = command_name(&tokens);
     match run(&globals, tokens) {
         Ok(Ok((value, human))) => {
-            emit(&globals, &value, human);
+            if globals.json {
+                emit_ok(&command, &value);
+            } else {
+                println!("{human}");
+            }
             ExitCode::from(0)
         }
         Ok(Err(e)) => {
             if globals.json {
-                eprintln!(
-                    "{}",
-                    json!({ "error": e.to_string() }).to_string()
-                );
+                emit_error(&command, &e);
             } else {
-                eprintln!("error: {e}");
+                eprintln!("error: {}", e.message);
+                if let Some(hint) = &e.hint {
+                    eprintln!("hint: {hint}");
+                }
             }
             ExitCode::from(1)
         }
         Err(Usage(msg)) => {
-            eprintln!("error: {msg}\n\n{HELP}");
+            if globals.json {
+                emit_error(
+                    &command,
+                    &YtError::new("usage_error", msg)
+                        .with_hint("Run `youtube-cli --help` for usage."),
+                );
+            } else {
+                eprintln!("error: {msg}\n\n{HELP}");
+            }
             ExitCode::from(2)
         }
     }

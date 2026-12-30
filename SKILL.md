@@ -75,8 +75,29 @@ consent; that is fine for personal use.
 ## Commands
 
 Global flags anywhere: `--json`, `--config-dir <dir>`,
-`--profile <name>`. Exit codes: 0 ok, 1 error, 2 usage. Progress
-and errors go to stderr; `--json` output goes to stdout.
+`--profile <name>`. Exit codes: 0 ok, 1 error, 2 usage.
+
+**JSON standard:** with `--json`, stdout is exactly one envelope
+object, success or failure; progress stays on stderr.
+
+```json
+{"ok": true, "command": "videos.list", "data": {...},
+ "meta": {"version": "0.2.0"}}
+{"ok": false, "command": "videos.upload",
+ "error": {"code": "quota_exceeded", "message": "...",
+           "http_status": 403, "reason": "quotaExceeded",
+           "retryable": false, "hint": "Quota resets at midnight Pacific..."},
+ "meta": {"version": "0.2.0"}}
+```
+
+Always parse the envelope: check `ok`, read payload from `data`,
+branch on `error.code` (stable: `quota_exceeded`, `rate_limited`,
+`auth_expired`, `not_authorized`, `unauthorized`, `forbidden`,
+`not_found`, `invalid_argument`, `invalid_request`, `usage_error`,
+`network_error`, `api_unavailable`, `api_error`, `io_error`,
+`invalid_config`). Respect `retryable`: never retry
+`quota_exceeded` the same day; show the user `message` + `hint`.
+This envelope is what the ThowiShell plugin consumes.
 
 ```sh
 youtube-cli channel

@@ -16,7 +16,90 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+pub type Result<T> = std::result::Result<T, YtError>;
+
+/// Typed error with a stable machine-readable `code`, so scripts and
+/// plugins can branch on the failure kind (quota, auth, not found...)
+/// instead of parsing message text. `message` is human-readable and
+/// clear about what happened; `hint` says what to do next when there
+/// is a known remedy; `retryable` tells callers whether retrying
+/// later can succeed.
+#[derive(Debug, Clone)]
+pub struct YtError {
+    pub code: String,
+    pub message: String,
+    pub http_status: Option<u16>,
+    pub reason: Option<String>,
+    pub retryable: bool,
+    pub hint: Option<String>,
+}
+
+impl YtError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        YtError {
+            code: code.to_string(),
+            message: message.into(),
+            http_status: None,
+            reason: None,
+            retryable: false,
+            hint: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn retryable(mut self) -> Self {
+        self.retryable = true;
+        self
+    }
+
+    /// JSON shape used by the CLI `--json` error envelope.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "message": self.message,
+            "http_status": self.http_status,
+            "reason": self.reason,
+            "retryable": self.retryable,
+            "hint": self.hint,
+        })
+    }
+}
+
+impl std::fmt::Display for YtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl Error for YtError {}
+
+impl From<&str> for YtError {
+    fn from(message: &str) -> Self {
+        YtError::new("api_error", message)
+    }
+}
+
+impl From<String> for YtError {
+    fn from(message: String) -> Self {
+        YtError::new("api_error", message)
+    }
+}
+
+impl From<std::io::Error> for YtError {
+    fn from(e: std::io::Error) -> Self {
+        YtError::new("io_error", e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for YtError {
+    fn from(e: serde_json::Error) -> Self {
+        YtError::new("invalid_response", format!("invalid JSON from Google: {e}"))
+    }
+}
 
 const API_BASE: &str = "https://www.googleapis.com/youtube/v3";
 const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/youtube/v3";
@@ -28,7 +111,11 @@ const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_RETRIES: u32 = 5;
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
-    Err(msg.into().into())
+    Err(YtError::new("invalid_argument", msg))
+}
+
+fn err_code<T>(code: &str, msg: impl Into<String>) -> Result<T> {
+    Err(YtError::new(code, msg))
 }
 
 fn now_secs() -> u64 {
@@ -145,7 +232,8 @@ fn base64url(data: &[u8]) -> String {
 
 fn random_token(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).map_err(|e| format!("random source failed: {e}"))?;
+    getrandom::fill(&mut buf)
+        .map_err(|e| YtError::new("io_error", format!("random source failed: {e}")))?;
     Ok(base64url(&buf))
 }
 
@@ -230,34 +318,106 @@ fn write_json_private(path: &Path, value: &Value) -> Result<()> {
 
 fn read_json(path: &Path) -> Result<Value> {
     let text = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        .map_err(|e| YtError::new("io_error", format!("cannot read {}: {e}", path.display())))?;
     serde_json::from_str(&text)
-        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()).into())
+        .map_err(|e| YtError::new("invalid_config", format!("invalid JSON in {}: {e}", path.display())))
 }
 
-fn api_error(status: u16, body: &str) -> Box<dyn Error + Send + Sync> {
+fn api_error(status: u16, body: &str) -> YtError {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         let e = &v["error"];
         let message = e["message"].as_str().unwrap_or("");
         let reason = e["errors"][0]["reason"].as_str().unwrap_or("");
         if !message.is_empty() {
-            let suffix = if reason.is_empty() {
-                String::new()
-            } else {
-                format!(" ({reason})")
+            let (code, clear, hint, retryable) = match reason {
+                "quotaExceeded" | "dailyLimitExceeded" => (
+                    "quota_exceeded",
+                    "the daily YouTube API quota for this Google Cloud project is used up"
+                        .to_string(),
+                    Some(
+                        "Quota resets at midnight Pacific. Retrying before then will not help; uploads (100/day) and search (100/day) have their own buckets."
+                            .to_string(),
+                    ),
+                    false,
+                ),
+                "rateLimitExceeded" | "userRateLimitExceeded" => (
+                    "rate_limited",
+                    "YouTube rate limit hit; too many requests in a short window".to_string(),
+                    Some("Wait a bit and retry with backoff.".to_string()),
+                    true,
+                ),
+                "authError" | "unauthorized" => (
+                    "unauthorized",
+                    "YouTube rejected the authorization".to_string(),
+                    Some("Authorize again with `youtube-cli auth login`.".to_string()),
+                    false,
+                ),
+                "forbidden" | "commentsDisabled" | "insufficientPermissions" => (
+                    "forbidden",
+                    format!("YouTube forbids this operation: {message}"),
+                    None,
+                    false,
+                ),
+                "notFound" | "videoNotFound" | "commentNotFound" => (
+                    "not_found",
+                    format!("not found: {message}"),
+                    None,
+                    false,
+                ),
+                _ if status == 404 => ("not_found", message.to_string(), None, false),
+                _ if status == 400 => ("invalid_request", message.to_string(), None, false),
+                _ if status >= 500 => (
+                    "api_unavailable",
+                    format!("YouTube API server error {status}: {message}"),
+                    Some("Transient Google-side failure; retry later.".to_string()),
+                    true,
+                ),
+                _ => (
+                    "api_error",
+                    format!("YouTube API error {status}: {message}"),
+                    None,
+                    false,
+                ),
             };
-            return format!("YouTube API error {status}: {message}{suffix}").into();
+            let mut error = YtError::new(code, clear);
+            error.http_status = Some(status);
+            if !reason.is_empty() {
+                error.reason = Some(reason.to_string());
+            }
+            error.retryable = retryable;
+            error.hint = hint;
+            return error;
         }
         if let Some(desc) = e.as_str() {
             let detail = v["error_description"].as_str().unwrap_or("");
-            return format!("Google OAuth error {status}: {desc} {detail}")
-                .trim()
-                .to_string()
-                .into();
+            let code = if desc == "invalid_grant" {
+                "auth_expired"
+            } else {
+                "oauth_error"
+            };
+            let mut error = YtError::new(
+                code,
+                format!("Google OAuth error {status}: {desc} {detail}")
+                    .trim()
+                    .to_string(),
+            );
+            error.http_status = Some(status);
+            error.reason = Some(desc.to_string());
+            return error;
         }
     }
     let snippet: String = body.chars().take(300).collect();
-    format!("HTTP {status}: {snippet}").into()
+    let mut error = YtError::new(
+        if status >= 500 {
+            "api_unavailable"
+        } else {
+            "api_error"
+        },
+        format!("HTTP {status}: {snippet}"),
+    );
+    error.http_status = Some(status);
+    error.retryable = status >= 500;
+    error
 }
 
 #[derive(Debug, Clone)]
@@ -393,9 +553,9 @@ impl YouTube {
             ));
         }
         let bytes = fs::read(source)
-            .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+            .map_err(|e| YtError::new("io_error", format!("cannot read {}: {e}", source.display())))?;
         let v: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{} is not valid JSON: {e}", source.display()))?;
+            .map_err(|e| YtError::new("invalid_config", format!("{} is not valid JSON: {e}", source.display())))?;
         let inner = if v.get("installed").is_some() {
             &v["installed"]
         } else if v.get("web").is_some() {
@@ -556,10 +716,11 @@ impl YouTube {
 
     fn access_token(&self) -> Result<String> {
         let token = read_json(&self.token_path()).map_err(|_| {
-            format!(
-                "profile '{}' is not authorized yet; run `youtube-cli auth login` or `auth url` + `auth complete`",
-                self.profile
+            YtError::new(
+                "not_authorized",
+                format!("profile '{}' is not authorized yet", self.profile),
             )
+            .with_hint("Run `youtube-cli auth login`, or `auth url` + `auth complete` on a server.")
         })?;
         let access = token["access_token"].as_str().unwrap_or("");
         let expires_at = token["expires_at"].as_u64().unwrap_or(0);
@@ -568,7 +729,7 @@ impl YouTube {
         }
         let refresh = token["refresh_token"].as_str().unwrap_or("");
         if refresh.is_empty() {
-            return err("stored token has no refresh_token; authorize again");
+            return err_code("auth_expired", "stored token has no refresh_token; authorize again");
         }
         let (client_id, client_secret, _) = self.client_credentials()?;
         let (status, _, body) = self.raw(
@@ -584,7 +745,8 @@ impl YouTube {
         )?;
         if status != 200 {
             if body.contains("invalid_grant") {
-                return err("refresh_token rejected (invalid_grant): it expired or was revoked. If the OAuth consent screen is in Testing mode, refresh tokens expire after 7 days; add the channel account as a test user or publish the consent screen to production, then authorize again.");
+                return Err(YtError::new("auth_expired", "the stored authorization expired or was revoked (invalid_grant)")
+                    .with_hint("Authorize again. If the OAuth consent screen is in Testing mode, refresh tokens expire after 7 days: publish the consent screen to production (Google Auth Platform > Audience > Publish app) and re-authorize once."));
             }
             return Err(api_error(status, &body));
         }
@@ -632,7 +794,7 @@ impl YouTube {
             ("PUT", RawBody::None) => apply!(self.agent.put(url)).send_empty(),
             _ => return err(format!("unsupported request: {method}")),
         }
-        .map_err(|e| format!("network error: {e}"))?;
+        .map_err(|e| YtError::new("network_error", format!("network error: {e}")).retryable())?;
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
@@ -700,7 +862,7 @@ impl YouTube {
         )?;
         match v["items"].get(0) {
             Some(item) => Ok(item.clone()),
-            None => err("the authorized account has no YouTube channel"),
+            None => err_code("not_found", "the authorized account has no YouTube channel"),
         }
     }
 
@@ -710,7 +872,7 @@ impl YouTube {
             .as_str()
             .unwrap_or("");
         if uploads.is_empty() {
-            return err("channel has no uploads playlist");
+            return err_code("not_found", "channel has no uploads playlist");
         }
         let mut query: Vec<(&str, String)> = vec![
             ("part", "snippet,status,contentDetails".into()),
@@ -761,7 +923,7 @@ impl YouTube {
         )?;
         match v["items"].get(0) {
             Some(item) => Ok(item.clone()),
-            None => err(format!("video not found: {id}")),
+            None => err_code("not_found", format!("video not found: {id}")),
         }
     }
 
@@ -790,7 +952,7 @@ impl YouTube {
     pub fn validate_upload(&self, path: &Path, opts: &UploadOptions) -> Result<Value> {
         Self::validate_upload_options(opts)?;
         let meta = fs::metadata(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            .map_err(|e| YtError::new("io_error", format!("cannot read {}: {e}", path.display())))?;
         if !meta.is_file() || meta.len() == 0 {
             return err(format!("{} is not a non-empty file", path.display()));
         }
@@ -827,7 +989,7 @@ impl YouTube {
             Self::validate_thumbnail(thumbnail)?;
         }
         let mut file = fs::File::open(path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+            .map_err(|e| YtError::new("io_error", format!("cannot open {}: {e}", path.display())))?;
         let total = file.metadata()?.len();
         if total == 0 {
             return err(format!("{} is empty", path.display()));
@@ -965,14 +1127,14 @@ impl YouTube {
                     .and_then(|(_, v)| parse_range_next(v))
                     .unwrap_or(0),
             )),
-            404 => err("upload session expired; start the upload again"),
+            404 => err_code("upload_session_expired", "upload session expired; start the upload again"),
             _ => Err(api_error(status, &body)),
         }
     }
 
     fn validate_thumbnail(path: &Path) -> Result<()> {
         let meta = fs::metadata(path)
-            .map_err(|e| format!("cannot read thumbnail {}: {e}", path.display()))?;
+            .map_err(|e| YtError::new("io_error", format!("cannot read thumbnail {}: {e}", path.display())))?;
         if !meta.is_file() || meta.len() == 0 {
             return err(format!("thumbnail {} is not a non-empty file", path.display()));
         }
@@ -1317,6 +1479,27 @@ mod tests {
         assert_eq!(parse_range_next("bytes=0-8388607"), Some(8388608));
         assert_eq!(parse_range_next("bytes=0-0"), Some(1));
         assert_eq!(parse_range_next("nonsense"), None);
+    }
+
+    #[test]
+    fn quota_error_is_classified() {
+        let body = r#"{"error":{"code":403,"message":"quota","errors":[{"reason":"quotaExceeded"}]}}"#;
+        let e = api_error(403, body);
+        assert_eq!(e.code, "quota_exceeded");
+        assert!(!e.retryable);
+        assert!(e.message.contains("daily YouTube API quota"));
+        assert!(e.hint.as_deref().unwrap_or("").contains("midnight Pacific"));
+        assert_eq!(e.to_json()["code"], "quota_exceeded");
+    }
+
+    #[test]
+    fn api_errors_classify_by_reason() {
+        let body = r#"{"error":{"code":404,"message":"nope","errors":[{"reason":"videoNotFound"}]}}"#;
+        assert_eq!(api_error(404, body).code, "not_found");
+        let body = r#"{"error":{"code":403,"message":"slow","errors":[{"reason":"rateLimitExceeded"}]}}"#;
+        let e = api_error(403, body);
+        assert_eq!(e.code, "rate_limited");
+        assert!(e.retryable);
     }
 
     #[test]

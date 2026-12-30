@@ -87,8 +87,8 @@ youtube-cli comments moderate <comment-id> --status heldForReview
 youtube-cli search rust tutorial --limit 5
 ```
 
-- `--json` on any command for machine-readable output (progress and
-  errors go to stderr). Exit codes: 0 ok, 1 error, 2 usage.
+- `--json` on any command for the standard envelope described
+  below. Exit codes: 0 ok, 1 error, 2 usage.
 - Uploads are resumable in 8 MiB chunks with retry/backoff. Default
   privacy is `private`; category `22` (People & Blogs) by default.
   Vertical videos up to 3 minutes are detected as Shorts.
@@ -97,6 +97,38 @@ youtube-cli search rust tutorial --limit 5
 - Multiple channels: `--profile <name>` keeps a separate token per
   profile, sharing one `client_secret.json`. Config dir can be moved
   with `--config-dir <dir>` or `YOUTUBE_CLI_HOME`.
+
+## JSON output standard
+
+With `--json`, stdout carries exactly one JSON envelope object for
+every command, success or failure; progress and diagnostics stay on
+stderr. That makes the CLI safe to drive from scripts and plugins:
+
+```json
+{"ok": true, "command": "videos.list", "data": { "...": "..." },
+ "meta": {"version": "0.2.0"}}
+```
+
+```json
+{"ok": false, "command": "videos.upload",
+ "error": {"code": "quota_exceeded",
+           "message": "the daily YouTube API quota for this Google Cloud project is used up",
+           "http_status": 403, "reason": "quotaExceeded",
+           "retryable": false,
+           "hint": "Quota resets at midnight Pacific. Retrying before then will not help; uploads (100/day) and search (100/day) have their own buckets."},
+ "meta": {"version": "0.2.0"}}
+```
+
+Branch on `error.code`, never on message text. Stable codes:
+`quota_exceeded`, `rate_limited`, `auth_expired`, `not_authorized`,
+`unauthorized`, `forbidden`, `not_found`, `invalid_argument`,
+`invalid_request`, `usage_error`, `network_error`,
+`api_unavailable`, `api_error`, `oauth_error`,
+`upload_session_expired`, `io_error`, `invalid_config`,
+`invalid_response`. `retryable` says whether retrying later can
+succeed; `hint` says what to do when there is a known remedy.
+Exit codes stay 0 ok, 1 error, 2 usage. Without `--json`, errors
+print the same clear message plus the hint on stderr.
 
 ## Command reference
 
