@@ -49,10 +49,12 @@ CHANNEL AND VIDEOS:
     videos get <video-id>
     videos upload <file> --title <t> [--description <d>]
         [--tags <a,b,c>] [--category <id>] [--privacy public|unlisted|private]
-        [--made-for-kids yes|no] [--notify-subscribers] [--dry-run]
+        [--made-for-kids yes|no] [--notify-subscribers]
+        [--thumbnail <image.jpg|png>] [--dry-run]
     videos update <video-id> [--title <t>] [--description <d>]
         [--tags <a,b,c>] [--category <id>] [--privacy <p>]
         [--made-for-kids yes|no]
+    videos thumbnail <video-id> <image.jpg|png>
     videos delete <video-id> [--yes] (dry-run without --yes)
 
 COMMENTS:
@@ -113,6 +115,7 @@ const VALUE_FLAGS: &[&str] = &[
     "text",
     "status",
     "port",
+    "thumbnail",
 ];
 const BOOL_FLAGS: &[&str] = &["yes", "dry-run", "force", "ban-author", "notify-subscribers"];
 
@@ -453,6 +456,7 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
                 made_for_kids: yes_no(args.flag("made-for-kids"), "made-for-kids")?
                     .unwrap_or(false),
                 notify_subscribers: args.has("notify-subscribers"),
+                thumbnail: args.flag("thumbnail").map(PathBuf::from),
             };
             let path = PathBuf::from(&file);
             if args.has("dry-run") {
@@ -514,6 +518,12 @@ fn run(globals: &Globals, tokens: Vec<String>) -> Result<CmdResult, Usage> {
             }
             yt.video_update(&id, &update)
                 .map(|v| (v, format!("Updated {id}")))
+        }
+        ["videos", "thumbnail"] => {
+            let id = args.require_pos(0, "video id")?;
+            let image = args.require_pos(1, "thumbnail image")?;
+            yt.set_thumbnail(&id, &PathBuf::from(&image))
+                .map(|v| (v, format!("Thumbnail set for {id}")))
         }
         ["videos", "delete"] => {
             let id = args.require_pos(0, "video id")?;

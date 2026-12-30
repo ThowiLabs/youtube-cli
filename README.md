@@ -59,6 +59,8 @@ youtube-cli videos list --limit 10
 youtube-cli videos upload video.mp4 --title "Hello" \
     --description "..." --tags rust,youtube --privacy unlisted
 youtube-cli videos upload short.mp4 --title "Short" --privacy public --dry-run
+youtube-cli videos upload video.mp4 --title "Hello" --thumbnail cover.jpg
+youtube-cli videos thumbnail <video-id> cover.jpg   # JPEG/PNG, max 2 MB
 youtube-cli videos update <video-id> --privacy public
 youtube-cli videos delete <video-id>            # dry-run; add --yes
 youtube-cli comments list <video-id>

@@ -199,6 +199,8 @@ pub fn mime_from_extension(path: &Path) -> &'static str {
         "flv" => "video/x-flv",
         "3gp" => "video/3gpp",
         "mpg" | "mpeg" => "video/mpeg",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
         _ => "application/octet-stream",
     }
 }
@@ -267,6 +269,8 @@ pub struct UploadOptions {
     pub privacy: String,
     pub made_for_kids: bool,
     pub notify_subscribers: bool,
+    /// Optional custom thumbnail image (JPEG/PNG, max 2 MB), set after upload.
+    pub thumbnail: Option<PathBuf>,
 }
 
 impl Default for UploadOptions {
@@ -279,6 +283,7 @@ impl Default for UploadOptions {
             privacy: "private".to_string(),
             made_for_kids: false,
             notify_subscribers: false,
+            thumbnail: None,
         }
     }
 }
@@ -789,9 +794,13 @@ impl YouTube {
         if !meta.is_file() || meta.len() == 0 {
             return err(format!("{} is not a non-empty file", path.display()));
         }
+        if let Some(thumbnail) = &opts.thumbnail {
+            Self::validate_thumbnail(thumbnail)?;
+        }
         let status = self.auth_status();
         Ok(json!({
             "dry_run": true,
+            "thumbnail": opts.thumbnail.as_ref().map(|p| p.display().to_string()),
             "file": path.display().to_string(),
             "size_bytes": meta.len(),
             "content_type": mime_from_extension(path),
@@ -813,6 +822,10 @@ impl YouTube {
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Value> {
         Self::validate_upload_options(opts)?;
+        if let Some(thumbnail) = &opts.thumbnail {
+            // Fail before spending upload quota on a bad thumbnail.
+            Self::validate_thumbnail(thumbnail)?;
+        }
         let mut file = fs::File::open(path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         let total = file.metadata()?.len();
@@ -866,7 +879,7 @@ impl YouTube {
             if offset >= total {
                 // All bytes sent but no final response: ask the session.
                 match self.upload_status(&session, &token, total)? {
-                    UploadState::Done(v) => return Ok(upload_result(v)),
+                    UploadState::Done(v) => return Ok(self.finish_upload(v, opts)),
                     UploadState::Resume(next) => offset = next,
                 }
                 continue;
@@ -893,7 +906,7 @@ impl YouTube {
                 Ok((200, _, body)) | Ok((201, _, body)) => {
                     let v: Value = serde_json::from_str(&body)?;
                     progress(total, total);
-                    return Ok(upload_result(v));
+                    return Ok(self.finish_upload(v, opts));
                 }
                 Ok((308, headers, _)) => {
                     failures = 0;
@@ -924,7 +937,7 @@ impl YouTube {
                     }
                     backoff(failures);
                     match self.upload_status(&session, &token, total) {
-                        Ok(UploadState::Done(v)) => return Ok(upload_result(v)),
+                        Ok(UploadState::Done(v)) => return Ok(self.finish_upload(v, opts)),
                         Ok(UploadState::Resume(next)) => offset = next,
                         Err(_) => {}
                     }
@@ -955,6 +968,62 @@ impl YouTube {
             404 => err("upload session expired; start the upload again"),
             _ => Err(api_error(status, &body)),
         }
+    }
+
+    fn validate_thumbnail(path: &Path) -> Result<()> {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("cannot read thumbnail {}: {e}", path.display()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return err(format!("thumbnail {} is not a non-empty file", path.display()));
+        }
+        if meta.len() > 2 * 1024 * 1024 {
+            return err("thumbnail is larger than 2 MB (YouTube limit)");
+        }
+        match mime_from_extension(path) {
+            "image/jpeg" | "image/png" => Ok(()),
+            _ => err("thumbnail must be a JPEG or PNG image"),
+        }
+    }
+
+    /// Set a custom thumbnail (thumbnails.set). JPEG/PNG, max 2 MB.
+    pub fn set_thumbnail(&self, video_id: &str, path: &Path) -> Result<Value> {
+        Self::validate_thumbnail(path)?;
+        let bytes = fs::read(path)?;
+        let token = self.access_token()?;
+        let url = format!(
+            "{UPLOAD_BASE}/thumbnails/set?videoId={}&uploadType=media",
+            percent_encode(video_id)
+        );
+        let (status, _, body) = self.raw(
+            "POST",
+            &url,
+            &[
+                ("Authorization".into(), format!("Bearer {token}")),
+                ("Content-Type".into(), mime_from_extension(path).into()),
+            ],
+            RawBody::Bytes(bytes),
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(api_error(status, &body));
+        }
+        let v: Value = serde_json::from_str(&body)?;
+        Ok(json!({
+            "video_id": video_id,
+            "thumbnail_set": true,
+            "thumbnails": v["items"][0].clone(),
+        }))
+    }
+
+    fn finish_upload(&self, v: Value, opts: &UploadOptions) -> Value {
+        let mut result = upload_result(v);
+        if let Some(thumbnail) = &opts.thumbnail {
+            let id = result["id"].as_str().unwrap_or("").to_string();
+            match self.set_thumbnail(&id, thumbnail) {
+                Ok(th) => result["thumbnail"] = th["thumbnails"].clone(),
+                Err(e) => result["thumbnail_error"] = json!(e.to_string()),
+            }
+        }
+        result
     }
 
     pub fn video_update(&self, id: &str, update: &VideoUpdate) -> Result<Value> {
